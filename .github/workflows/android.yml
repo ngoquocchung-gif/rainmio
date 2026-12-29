@@ -1,0 +1,85 @@
+name: Dựng APK và AAB Rainmio
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  VERSION_SERIES: '1.0'
+  FLUTTER_VERSION: '3.50.4'
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Cài Flutter
+        run: |
+          curl -sSfL "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" | tar xJ -C "$RUNNER_TEMP"
+          git config --global --add safe.directory "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+
+      - name: Kiểm tra mã
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Chuẩn bị khóa ký
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::warning::Chưa có khóa ký, bản này chỉ có APK để cài thử, chưa có AAB cho Google Play."
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_B64" | tr -d ' \r\n\t' | base64 -d > "$RUNNER_TEMP/release.jks"
+          KEY_ALIAS="${KEY_ALIAS:-upload}"
+          keytool -list -keystore "$RUNNER_TEMP/release.jks" -storepass "$KS_PASS" -alias "$KEY_ALIAS" >/dev/null \
+            || { echo "::error::Không mở được khóa ký. Kiểm tra lại các secret ANDROID_KEYSTORE_*."; exit 1; }
+          {
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KS_PASS"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS"
+            echo "ANDROID_KEY_PASSWORD=${KEY_PASS:-$KS_PASS}"
+          } >> "$GITHUB_ENV"
+
+      - name: Dựng app
+        env:
+          ADMOB_APP_ID: ${{ vars.ADMOB_APP_ID }}
+          ADMOB_BANNER_ID: ${{ vars.ADMOB_BANNER_ID }}
+          ADMOB_REWARDED_ID: ${{ vars.ADMOB_REWARDED_ID }}
+        run: |
+          if [ -z "$ADMOB_APP_ID" ]; then
+            ADMOB_BANNER_ID=""; ADMOB_REWARDED_ID=""
+            echo "::warning::Chưa có ADMOB_APP_ID: bản này không có quảng cáo và mở sẵn mọi âm thanh."
+          fi
+          NAME="${VERSION_SERIES}.${GITHUB_RUN_NUMBER}"
+          ARGS=(--release --build-name "$NAME" --build-number "$GITHUB_RUN_NUMBER"
+            --dart-define "ADMOB_BANNER_ID=$ADMOB_BANNER_ID" --dart-define "ADMOB_REWARDED_ID=$ADMOB_REWARDED_ID")
+          mkdir -p dist
+          flutter build apk "${ARGS[@]}"
+          cp build/app/outputs/flutter-apk/app-release.apk dist/rainmio.apk
+          if [ -n "$ANDROID_KEYSTORE_PATH" ]; then
+            flutter build appbundle "${ARGS[@]}"
+            cp build/app/outputs/bundle/release/app-release.aab dist/rainmio.aab
+          fi
+          echo "APP_VERSION=$NAME" >> "$GITHUB_ENV"
+
+      - name: Đưa lên Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v$APP_VERSION" dist/* --title "Rainmio $APP_VERSION" --target "$GITHUB_SHA" --notes "APK để cài thử, AAB (nếu có) để tải lên Google Play."
